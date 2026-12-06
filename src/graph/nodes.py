@@ -9,6 +9,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 from src.config import GEMINI_MODEL, GOOGLE_AI_STUDIO_API_KEY
 from src.data.openaq_client import fetch_city_data
+from src.data.who import WHO_GUIDELINES
 from src.graph.state import GraphState
 from src.graph.summary import summarise_measurements
 from src.models.schemas import ChatMessage, Measurement
@@ -17,15 +18,6 @@ logger = logging.getLogger(__name__)
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
-# WHO 24-hour guideline values (µg/m³ unless noted)
-_WHO_GUIDELINES: dict[str, str] = {
-    "pm25": "15 µg/m³",
-    "pm10": "45 µg/m³",
-    "no2": "25 µg/m³",
-    "o3": "100 µg/m³",
-    "so2": "40 µg/m³",
-}
-
 _ANALYSIS_SYSTEM_PROMPT = (_PROMPTS_DIR / "analysis.txt").read_text()
 _RESPOND_SYSTEM_PROMPT = (_PROMPTS_DIR / "respond.txt").read_text()
 
@@ -33,7 +25,8 @@ _RESPOND_SYSTEM_PROMPT = (_PROMPTS_DIR / "respond.txt").read_text()
 def _format_who_guidelines() -> str:
     """Format WHO guidelines for inclusion in the system prompt."""
     return "\n      ".join(
-        f"- {param.upper()}: {val}" for param, val in _WHO_GUIDELINES.items()
+        f"- {pollutant.value.upper()}: {g.value:g} {g.unit} ({g.averaging} mean)"
+        for pollutant, g in WHO_GUIDELINES.items()
     )
 
 

@@ -536,7 +536,10 @@ class TestGrounding:
         system_msg = call_args[0][1]
         assert "15 µg/m³" in system_msg  # PM2.5 guideline
         assert "45 µg/m³" in system_msg  # PM10 guideline
+        assert "100 µg/m³ (8h mean)" in system_msg  # O3 8h guideline
+        assert "4 mg/m³ (24h mean)" in system_msg  # CO 24h guideline
         assert "ONLY use the data provided" in system_msg
+        assert "station-day exceedance" in system_msg
 
     async def test_respond_prompt_enforces_grounding(self):
         """Respond system prompt instructs LLM to stick to provided data."""
