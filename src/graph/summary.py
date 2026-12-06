@@ -183,14 +183,25 @@ def _format_who_line(measurements: list[Measurement], pollutant: Pollutant, guid
     )
 
 
-def summarise_measurements(measurements: list[Measurement]) -> str:
+def summarise_measurements(
+    measurements: list[Measurement],
+    *,
+    skipped_sensors: int = 0,
+    total_sensors: int = 0,
+) -> str:
     """Build a compact text summary of measurements for the LLM context."""
+    prefix_lines: list[str] = []
+    if skipped_sensors > 0:
+        prefix_lines.append(f"Sensors skipped: {skipped_sensors} of {total_sensors}")
+
     if not measurements:
+        if prefix_lines:
+            return "\n".join([*prefix_lines, "No measurements available."])
         return "No measurements available."
 
     groups = _group_by_pollutant_unit(measurements)
 
-    lines: list[str] = []
+    lines: list[str] = list(prefix_lines)
     for (pollutant, unit), ms in sorted(groups.items(), key=lambda x: (x[0][0].value, x[0][1])):
         ms_sorted = sorted(ms, key=lambda m: _to_utc(m.datetime_from))
         values = [m.value for m in ms_sorted]

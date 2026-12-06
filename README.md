@@ -14,7 +14,7 @@ A Streamlit dashboard that displays real-time air quality data for major UK citi
 - **Time-series chart** — Plotly line chart per pollutant with WHO guideline threshold lines
 - **Station map** — Interactive OpenStreetMap with stations color-coded by WHO band (good / moderate / poor)
 - **Pollutant info** — Description of each pollutant, its sources, and health impact
-- **Smart caching** — Fetched data is cached per city + time range; switching back reuses cached results without re-hitting the API
+- **Smart caching** — Fetched data and analyses are shared across sessions in a 15-minute expiring cache (with global refresh cooldown); OpenAQ requests automatically retry transient rate-limit, 5xx, and network errors with backoff, and show a partial-data warning if any sensors could not be fetched
 
 ### AI-Powered Analysis
 - **Automated air quality summary** — Gemini 2.5 Flash generates a natural-language analysis on every city selection, comparing pollutant levels against WHO 24-hour guidelines

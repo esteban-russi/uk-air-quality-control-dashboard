@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
+from datetime import datetime, timezone
 
 import streamlit as st
 
+from src.cache import (
+    bump_generation,
+    fetch_and_analyse_cached,
+    format_freshness,
+    get_generation,
+    get_generation_store,
+)
 from src.config import CITIES, DEFAULT_RANGE_KEY, TIME_RANGES
-from src.graph.chain import analysis_chain
 from src.models.schemas import Pollutant
 from src.ui.charts import POLLUTANT_META, render_charts
 from src.ui.chat import render_chat
@@ -28,54 +34,10 @@ _OPTION_TO_POLLUTANT: dict[str, Pollutant] = {
 }
 
 # --- Session state init ---
-# `cache` holds fetched data + analysis keyed by (city, range_key) so toggling
-# between ranges or revisiting a city does not re-hit the OpenAQ API.
-if "cache" not in st.session_state:
-    st.session_state.cache = {}
 if "selected_city" not in st.session_state:
     st.session_state.selected_city = CITIES[0]
 if "selected_range_key" not in st.session_state:
     st.session_state.selected_range_key = DEFAULT_RANGE_KEY
-if "fetch_error" not in st.session_state:
-    st.session_state.fetch_error = None
-
-
-def _fetch_and_analyse(city: str, range_key: str, force: bool = False) -> None:
-    """Fetch air quality data and run LLM analysis, caching by (city, range_key)."""
-    cache_key = (city, range_key)
-    if not force and cache_key in st.session_state.cache:
-        # Cache hit — clear stale chat from the previous selection.
-        st.session_state.fetch_error = None
-        st.session_state.chat_history = []
-        return
-
-    range_cfg = TIME_RANGES[range_key]
-    try:
-        st.session_state.fetch_error = None
-        st.session_state.chat_history = []
-        result = asyncio.run(
-            analysis_chain.ainvoke({
-                "city": city,
-                "hours": range_cfg["hours"],
-                "granularity": range_cfg["granularity"],
-                "range_label": range_key.lower(),
-            })
-        )
-        if result.get("error"):
-            st.session_state.fetch_error = result["error"]
-            return
-        st.session_state.cache[cache_key] = {
-            "data": result.get("measurements"),
-            "analysis": result.get("analysis", ""),
-        }
-    except Exception as exc:
-        st.session_state.fetch_error = str(exc)
-
-
-def _current_entry() -> dict | None:
-    """Return the cached entry for the current (city, range) selection, or None."""
-    key = (st.session_state.selected_city, st.session_state.selected_range_key)
-    return st.session_state.cache.get(key)
 
 
 # --- Title ---
@@ -113,7 +75,7 @@ with col_btn:
     refresh = st.button("Refresh data", use_container_width=True)
 
 
-# --- Resolve fetch: refresh forces a new call; selection change uses cache when present ---
+# --- Resolve fetch via shared expiring cache ---
 selection_changed = (
     selected_city != st.session_state.selected_city
     or selected_range_key != st.session_state.selected_range_key
@@ -121,25 +83,50 @@ selection_changed = (
 st.session_state.selected_city = selected_city
 st.session_state.selected_range_key = selected_range_key
 
-cache_key = (selected_city, selected_range_key)
-need_fetch = refresh or cache_key not in st.session_state.cache
-
-if need_fetch:
-    spinner_msg = (
-        f"Fetching {selected_range_key.lower()} for {selected_city} and generating analysis..."
-        if cache_key not in st.session_state.cache
-        else f"Refreshing {selected_city}..."
-    )
-    with st.spinner(spinner_msg):
-        _fetch_and_analyse(selected_city, selected_range_key, force=refresh)
-elif selection_changed:
-    # Switching to an already-cached entry — reset transient chat state without refetch.
-    st.session_state.fetch_error = None
+if selection_changed:
     st.session_state.chat_history = []
 
+generations, gen_lock = get_generation_store()
+cache_key = (selected_city, selected_range_key)
+generation = get_generation(generations, gen_lock, cache_key)
+
+fetch_error: str | None = None
+entry: dict | None = None
+
+try:
+    call_started_at = datetime.now(timezone.utc)
+    with st.spinner(
+        f"Fetching {selected_range_key.lower()} for {selected_city} and generating analysis..."
+    ):
+        entry = fetch_and_analyse_cached(selected_city, selected_range_key, generation)
+
+    if refresh:
+        data_fetched_at = entry["data"].fetched_at
+        if data_fetched_at >= call_started_at:
+            # Cache had expired or was empty; fresh data was just fetched above.
+            st.session_state.chat_history = []
+        else:
+            new_generation, bumped = bump_generation(
+                generations,
+                gen_lock,
+                cache_key,
+                fetched_at=data_fetched_at,
+                now=call_started_at,
+            )
+            if bumped:
+                st.session_state.chat_history = []
+                with st.spinner(f"Refreshing {selected_city}..."):
+                    entry = fetch_and_analyse_cached(
+                        selected_city, selected_range_key, new_generation
+                    )
+            else:
+                st.toast("Data was just updated — please wait a minute before refreshing again.")
+except Exception as exc:
+    fetch_error = str(exc)
+
 # --- Main content ---
-if st.session_state.fetch_error:
-    error_msg = st.session_state.fetch_error
+if fetch_error:
+    error_msg = fetch_error
     if "rate limit" in error_msg.lower() or "429" in error_msg:
         st.warning("⏳ API rate limit reached. Please wait a moment and try again.")
     elif "401" in error_msg or "unauthorized" in error_msg.lower():
@@ -149,24 +136,32 @@ if st.session_state.fetch_error:
     else:
         st.error(f"Failed to fetch data: {error_msg}")
 else:
-    entry = _current_entry()
     if entry is None or entry["data"] is None:
         st.info("Loading...")
     else:
         data = entry["data"]
         analysis = entry["analysis"]
+        partial_warning = (
+            f"Data incomplete: {data.skipped_sensors} of {data.total_sensors} sensors "
+            "could not be fetched (rate limit or API errors). "
+            "Figures below may under-represent some stations."
+        )
         if not data.stations:
+            if data.is_partial:
+                st.warning(partial_warning)
             st.warning(
                 f"No monitoring stations with data found near {data.city} "
                 f"for {selected_range_key.lower()}. Try another city or a different range."
             )
         else:
-            fetched = data.fetched_at.strftime("%Y-%m-%d %H:%M UTC")
+            freshness = format_freshness(data.fetched_at)
             st.info(
                 f"Found **{len(data.stations)}** station(s) with "
                 f"**{len(data.all_measurements)}** measurements over **{selected_range_key.lower()}**. "
-                f"Last updated {fetched}."
+                f"{freshness}"
             )
+            if data.is_partial:
+                st.warning(partial_warning)
             st.divider()
             st.caption("Select a pollutant below to view charts and station map.")
             # --- Pollutant selector (below info) ---

@@ -30,9 +30,18 @@ def _format_who_guidelines() -> str:
     )
 
 
-def _summarise_measurements(measurements: list[Measurement]) -> str:
+def _summarise_measurements(
+    measurements: list[Measurement],
+    *,
+    skipped_sensors: int = 0,
+    total_sensors: int = 0,
+) -> str:
     """Build a compact text summary of measurements for the LLM context."""
-    return summarise_measurements(measurements)
+    return summarise_measurements(
+        measurements,
+        skipped_sensors=skipped_sensors,
+        total_sensors=total_sensors,
+    )
 
 
 def _get_llm() -> ChatGoogleGenerativeAI:
@@ -73,7 +82,11 @@ async def analyze(state: GraphState) -> GraphState:
         return {**state, "analysis": ""}
 
     range_label = state.get("range_label") or f"last {state.get('hours', 48)} hours"
-    summary = _summarise_measurements(data.all_measurements)
+    summary = _summarise_measurements(
+        data.all_measurements,
+        skipped_sensors=data.skipped_sensors,
+        total_sensors=data.total_sensors,
+    )
     system_prompt = _ANALYSIS_SYSTEM_PROMPT.format(
         who_guidelines=_format_who_guidelines(),
         range_label=range_label,
@@ -117,9 +130,14 @@ async def respond(state: GraphState) -> GraphState:
     # Build data context for the LLM
     data_context = ""
     if data:
+        data_summary = _summarise_measurements(
+            data.all_measurements,
+            skipped_sensors=data.skipped_sensors,
+            total_sensors=data.total_sensors,
+        )
         data_context = (
             f"City: {data.city}\n"
-            f"Data summary:\n{_summarise_measurements(data.all_measurements)}"
+            f"Data summary:\n{data_summary}"
         )
 
     # Assemble messages

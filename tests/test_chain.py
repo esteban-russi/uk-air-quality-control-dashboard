@@ -342,6 +342,14 @@ class TestSummariseMeasurements:
         assert start_ts == datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc)
         assert series == [15.0]
 
+    def test_summary_includes_sensors_skipped_only_when_partial(self):
+        ms = [_make_measurement(value=10.0, parameter=Pollutant.PM25)]
+        complete = _summarise_measurements(ms, skipped_sensors=0, total_sensors=3)
+        assert "Sensors skipped" not in complete
+
+        partial = _summarise_measurements(ms, skipped_sensors=2, total_sensors=5)
+        assert "Sensors skipped: 2 of 5" in partial
+
 
 # ---------------------------------------------------------------------------
 # Analysis chain (retrieve → analyze → END)
@@ -423,6 +431,31 @@ class TestAnalysisChain:
         assert "London" in human_msg
         assert "PM25" in human_msg
         assert "Station A" in human_msg
+        assert "Sensors skipped" not in human_msg
+
+    async def test_analysis_includes_sensors_skipped_when_partial(self):
+        """Partial CityAirQuality includes 'Sensors skipped: X of Y' in the LLM prompt."""
+        city_data = _make_city_data().model_copy(
+            update={"total_sensors": 6, "skipped_sensors": 2}
+        )
+        mock_llm = _fake_llm_response("Partial data analysis.")
+
+        with (
+            patch(
+                "src.graph.nodes.fetch_city_data",
+                new_callable=AsyncMock,
+                return_value=city_data,
+            ),
+            patch("src.graph.nodes._get_llm", return_value=mock_llm),
+        ):
+            chain = build_analysis_chain()
+            await chain.ainvoke({"city": "London"})
+
+        call_args = mock_llm.ainvoke.call_args[0][0]
+        system_msg = call_args[0][1]
+        human_msg = call_args[-1][1]
+        assert "Sensors skipped: 2 of 6" in human_msg
+        assert "incomplete" in system_msg.lower()
 
 
 # ---------------------------------------------------------------------------
