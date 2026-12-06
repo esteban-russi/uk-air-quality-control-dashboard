@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import random
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -13,7 +15,9 @@ from src.config import (
     OPENAQ_API_KEY,
     OPENAQ_BASE_URL,
     OPENAQ_MAX_CONCURRENT,
+    OPENAQ_MAX_RETRIES,
     OPENAQ_MEASUREMENTS_LIMIT,
+    OPENAQ_RETRY_MAX_WAIT_S,
     OPENAQ_SEARCH_RADIUS_M,
     POLLUTANT_PARAMS,
 )
@@ -27,6 +31,8 @@ from src.models.schemas import (
 )
 
 _VALID_GRANULARITIES: frozenset[str] = frozenset({"hours", "days"})
+_LOCATIONS_PAGE_LIMIT: int = 1000
+_LOCATIONS_MAX_PAGES: int = 5
 
 logger = logging.getLogger(__name__)
 
@@ -38,24 +44,113 @@ def _headers() -> dict[str, str]:
     return headers
 
 
+def _retry_wait_seconds(attempt: int, response: httpx.Response | None = None) -> float:
+    """Compute wait time before retry: numeric Retry-After or capped exponential backoff."""
+    if response is not None:
+        raw_retry_after = response.headers.get("Retry-After")
+        if raw_retry_after is not None:
+            try:
+                seconds = float(raw_retry_after.strip())
+            except ValueError:
+                seconds = -1.0
+            if math.isfinite(seconds) and seconds >= 0:
+                return min(seconds, float(OPENAQ_RETRY_MAX_WAIT_S))
+    wait = float(2**attempt) + random.uniform(0.0, 0.25)
+    return min(wait, float(OPENAQ_RETRY_MAX_WAIT_S))
+
+
+async def _get_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict,
+    semaphore: asyncio.Semaphore | None = None,
+) -> httpx.Response:
+    """Perform an HTTP GET with retry and backoff on 429, 5xx, timeout, and transport errors.
+
+    If a semaphore is provided, it is only held during the HTTP request itself and
+    released while sleeping between retry attempts.
+    """
+    for attempt in range(OPENAQ_MAX_RETRIES + 1):
+        try:
+            if semaphore is not None:
+                async with semaphore:
+                    resp = await client.get(url, params=params)
+            else:
+                resp = await client.get(url, params=params)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            if attempt >= OPENAQ_MAX_RETRIES:
+                raise
+            wait_s = _retry_wait_seconds(attempt)
+            logger.warning(
+                "OpenAQ request error (%s) for %s; retrying in %.2fs (attempt %d/%d)",
+                exc,
+                url,
+                wait_s,
+                attempt + 1,
+                OPENAQ_MAX_RETRIES,
+            )
+            await asyncio.sleep(wait_s)
+            continue
+
+        if resp.status_code == 429 or 500 <= resp.status_code < 600:
+            if attempt < OPENAQ_MAX_RETRIES:
+                wait_s = _retry_wait_seconds(attempt, resp)
+                logger.warning(
+                    "OpenAQ HTTP %d for %s; retrying in %.2fs (attempt %d/%d)",
+                    resp.status_code,
+                    url,
+                    wait_s,
+                    attempt + 1,
+                    OPENAQ_MAX_RETRIES,
+                )
+                await asyncio.sleep(wait_s)
+                continue
+            resp.raise_for_status()
+
+        resp.raise_for_status()
+        return resp
+
+    raise RuntimeError(f"OpenAQ request failed after {OPENAQ_MAX_RETRIES} retries: {url}")
+
+
 async def _fetch_locations(
     client: httpx.AsyncClient,
     city: CityCoordinates,
 ) -> list[dict]:
-    """Find monitoring locations near a city's coordinates."""
-    params = {
-        "coordinates": f"{city.latitude},{city.longitude}",
-        "radius": OPENAQ_SEARCH_RADIUS_M,
-        "limit": 100,
-    }
-    resp = await client.get(f"{OPENAQ_BASE_URL}/locations", params=params)
-    if resp.status_code == 429:
-        raise RuntimeError(
-            "OpenAQ rate limit exceeded. Please wait a minute and try again."
-        )
-    resp.raise_for_status()
-    data = resp.json()
-    return data.get("results", [])
+    """Find monitoring locations near a city's coordinates with pagination and de-duplication."""
+    locations: list[dict] = []
+    seen_ids: set[int] = set()
+    url = f"{OPENAQ_BASE_URL}/locations"
+
+    for page in range(1, _LOCATIONS_MAX_PAGES + 1):
+        params = {
+            "coordinates": f"{city.latitude},{city.longitude}",
+            "radius": OPENAQ_SEARCH_RADIUS_M,
+            "limit": _LOCATIONS_PAGE_LIMIT,
+            "page": page,
+        }
+        try:
+            resp = await _get_with_retry(client, url, params)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429:
+                raise RuntimeError(
+                    "OpenAQ rate limit exceeded. Please wait a minute and try again."
+                ) from exc
+            raise
+
+        page_results = resp.json().get("results", [])
+        for loc in page_results:
+            loc_id = loc.get("id")
+            if loc_id is not None:
+                if loc_id in seen_ids:
+                    continue
+                seen_ids.add(loc_id)
+            locations.append(loc)
+
+        if len(page_results) < _LOCATIONS_PAGE_LIMIT:
+            break
+
+    return locations
 
 
 def _extract_sensors(location: dict) -> list[dict]:
@@ -87,12 +182,7 @@ async def _fetch_sensor_series(
         "limit": OPENAQ_MEASUREMENTS_LIMIT,
     }
     url = f"{OPENAQ_BASE_URL}/sensors/{sensor_id}/{granularity}"
-    async with semaphore:
-        resp = await client.get(url, params=params)
-    if resp.status_code == 429:
-        logger.warning("Rate limited fetching sensor %s, skipping", sensor_id)
-        return []
-    resp.raise_for_status()
+    resp = await _get_with_retry(client, url, params, semaphore=semaphore)
     data = resp.json()
     return data.get("results", [])
 
@@ -191,7 +281,15 @@ async def fetch_city_data(
                 loc_sensor_pairs.append((loc, sensor))
 
         if not loc_sensor_pairs:
-            return CityAirQuality(city=city_name, stations=[])
+            return CityAirQuality(
+                city=city_name,
+                stations=[],
+                total_sensors=0,
+                skipped_sensors=0,
+            )
+
+        total_sensors = len(loc_sensor_pairs)
+        skipped_sensors = 0
 
         results = await asyncio.gather(
             *[
@@ -208,6 +306,7 @@ async def fetch_city_data(
         for (loc, sensor), raw_or_exc in zip(loc_sensor_pairs, results):
             loc_id: int = loc["id"]
             if isinstance(raw_or_exc, Exception):
+                skipped_sensors += 1
                 logger.warning("Failed to fetch sensor %s: %s", sensor["id"], raw_or_exc)
                 continue
             loc_meta.setdefault(loc_id, loc)
@@ -237,4 +336,9 @@ async def fetch_city_data(
                 )
             )
 
-    return CityAirQuality(city=city_name, stations=stations)
+    return CityAirQuality(
+        city=city_name,
+        stations=stations,
+        total_sensors=total_sensors,
+        skipped_sensors=skipped_sensors,
+    )

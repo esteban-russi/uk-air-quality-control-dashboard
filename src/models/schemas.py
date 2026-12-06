@@ -44,6 +44,12 @@ class CityAirQuality(BaseModel):
     city: str
     stations: list[StationData] = Field(default_factory=list)
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    total_sensors: int = 0
+    skipped_sensors: int = 0
+
+    @property
+    def is_partial(self) -> bool:
+        return self.skipped_sensors > 0
 
     @property
     def all_measurements(self) -> list[Measurement]:

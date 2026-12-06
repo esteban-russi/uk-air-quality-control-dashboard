@@ -152,6 +152,20 @@ class TestCityAirQuality:
         c = CityAirQuality(city="London")
         assert c.fetched_at is not None
 
+    def test_partial_sensor_defaults_and_property(self):
+        complete = CityAirQuality(city="London", total_sensors=4, skipped_sensors=0)
+        assert complete.total_sensors == 4
+        assert complete.skipped_sensors == 0
+        assert complete.is_partial is False
+
+        partial = CityAirQuality(city="London", total_sensors=4, skipped_sensors=1)
+        assert partial.is_partial is True
+
+        default = CityAirQuality(city="London")
+        assert default.total_sensors == 0
+        assert default.skipped_sensors == 0
+        assert default.is_partial is False
+
 
 # --- ChatMessage ---
 

@@ -17,7 +17,12 @@ OPENAQ_BASE_URL: str = "https://api.openaq.org/v3"
 OPENAQ_SEARCH_RADIUS_M: int = 25_000  # metres, max allowed by API
 OPENAQ_MEASUREMENTS_LIMIT: int = 1000
 OPENAQ_MAX_CONCURRENT: int = 5  # cap on simultaneous sensor calls — protects rate limit
+OPENAQ_MAX_RETRIES: int = 3
+OPENAQ_RETRY_MAX_WAIT_S: int = 10
 MEASUREMENT_WINDOW_HOURS: int = 48
+
+# --- Caching ---
+CACHE_TTL_SECONDS: int = 900
 
 # --- Time range options for the UI selector ---
 # granularity drives which OpenAQ endpoint we hit: /sensors/{id}/hours vs /days

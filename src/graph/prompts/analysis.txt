@@ -41,6 +41,8 @@ Analysis requirements:
   cite the peak reading with its timestamp and station.
 - Highlight any sudden spikes or drops visible in the time series.
 - If a pollutant has no data, say so briefly.
+- If the data summary reports skipped sensors, mention in one sentence that
+  the data is incomplete and figures may under-represent some stations.
 
 Format:
 - Keep the summary to 3-5 short paragraphs.
