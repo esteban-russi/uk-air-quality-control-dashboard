@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 from src.graph.chain import build_analysis_chain, build_chat_chain, _should_respond
 from src.graph.nodes import _summarise_measurements
+from src.graph.summary import (
+    _build_bucketed_series,
+    _detect_bucket_step,
+    _downsample_series,
+)
 from src.models.schemas import (
     ChatMessage,
     CityAirQuality,
@@ -27,13 +32,17 @@ def _make_measurement(
     location_id: int = 1,
     sensor_id: int = 100,
     location_name: str = "Station A",
+    datetime_from: datetime | None = None,
+    datetime_to: datetime | None = None,
 ) -> Measurement:
+    dt_from = datetime_from or datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc)
+    dt_to = datetime_to or (dt_from + timedelta(hours=1))
     return Measurement(
         value=value,
         parameter=parameter,
         unit=unit,
-        datetime_from=datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc),
-        datetime_to=datetime(2024, 6, 1, 11, 0, tzinfo=timezone.utc),
+        datetime_from=dt_from,
+        datetime_to=dt_to,
         location_id=location_id,
         sensor_id=sensor_id,
         location_name=location_name,
@@ -126,6 +135,212 @@ class TestSummariseMeasurements:
         result = _summarise_measurements(ms)
         assert "Alpha" in result
         assert "Beta" in result
+
+    def test_bucketing_and_cross_station_averaging_hourly(self):
+        base = datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc)
+        ms = [
+            _make_measurement(value=10.0, location_id=1, location_name="Alpha", datetime_from=base),
+            _make_measurement(value=20.0, location_id=2, location_name="Beta", datetime_from=base),
+            _make_measurement(
+                value=14.0,
+                location_id=1,
+                location_name="Alpha",
+                datetime_from=base + timedelta(hours=1),
+            ),
+            _make_measurement(
+                value=18.0,
+                location_id=2,
+                location_name="Beta",
+                datetime_from=base + timedelta(hours=1),
+            ),
+            _make_measurement(
+                value=30.0,
+                location_id=1,
+                location_name="Alpha",
+                datetime_from=base + timedelta(hours=2),
+            ),
+        ]
+        result = _summarise_measurements(ms)
+        assert "series (from 2024-06-01 10:00 UTC, step 1h): 15.0, 16.0, 30.0" in result
+
+    def test_bucketing_daily_native_step(self):
+        base = datetime(2024, 6, 1, 0, 0, tzinfo=timezone.utc)
+        ms = [
+            _make_measurement(
+                value=10.0,
+                location_id=1,
+                location_name="Alpha",
+                datetime_from=base + timedelta(days=d),
+                datetime_to=base + timedelta(days=d + 1),
+            )
+            for d in (0, 1, 3)
+        ]
+        ms.append(
+            _make_measurement(
+                value=20.0,
+                location_id=2,
+                location_name="Beta",
+                datetime_from=base,
+                datetime_to=base + timedelta(days=1),
+            )
+        )
+        assert _detect_bucket_step(ms) == timedelta(days=1)
+        result = _summarise_measurements(ms)
+        assert "series (from 2024-06-01 00:00 UTC, step 1d): 15.0, 10.0, -, 10.0" in result
+
+    def test_missing_buckets_rendered_as_dash(self):
+        base = datetime(2024, 6, 1, 8, 0, tzinfo=timezone.utc)
+        ms = [
+            _make_measurement(value=10.0, datetime_from=base),
+            _make_measurement(value=20.0, datetime_from=base + timedelta(hours=1)),
+            # hour 2 and hour 3 missing
+            _make_measurement(value=40.0, datetime_from=base + timedelta(hours=4)),
+        ]
+        result = _summarise_measurements(ms)
+        assert "series (from 2024-06-01 08:00 UTC, step 1h): 10.0, 20.0, -, -, 40.0" in result
+
+    def test_downsampling_720_hourly_points_to_at_most_48(self):
+        base = datetime(2024, 5, 1, 0, 0, tzinfo=timezone.utc)
+        ms = [
+            _make_measurement(
+                value=float(i),
+                datetime_from=base + timedelta(hours=i),
+            )
+            for i in range(720)
+        ]
+        result = _summarise_measurements(ms)
+        series_line = next(
+            line for line in result.splitlines() if "series (" in line
+        )
+        assert "from 2024-05-01 00:00 UTC, step 15h" in series_line
+        values_part = series_line.split("): ", 1)[1]
+        points = values_part.split(", ")
+        assert len(points) <= 48
+        assert len(points) == 48
+        # First chunk averages 0..14 -> 7.0; last chunk averages 705..719 -> 712.0
+        assert points[0] == "7.0"
+        assert points[-1] == "712.0"
+
+    def test_downsampling_boundary_48_vs_49_and_missing_chunk(self):
+        # 48 points stay untouched at 1h
+        vals_48: list[float | None] = [float(i) for i in range(48)]
+        ds_48, step_48 = _downsample_series(vals_48, timedelta(hours=1))
+        assert len(ds_48) == 48
+        assert step_48 == timedelta(hours=1)
+
+        # 49 points downsample by factor 2 -> 25 points at 2h
+        vals_49: list[float | None] = [10.0] * 49
+        vals_49[4] = None
+        vals_49[5] = None  # whole chunk [4:6] missing -> stays None
+        vals_49[6] = 20.0
+        vals_49[7] = None  # partial chunk -> averages present values (20.0)
+        ds_49, step_49 = _downsample_series(vals_49, timedelta(hours=1))
+        assert len(ds_49) == 25
+        assert step_49 == timedelta(hours=2)
+        assert ds_49[2] is None
+        assert ds_49[3] == 20.0
+
+    def test_peak_latest_and_station_extremes(self):
+        base = datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc)
+        ms = [
+            # Station A: readings 5.0, 50.0 (peak!), 5.0 -> mean 20.0
+            _make_measurement(value=5.0, location_id=1, location_name="Alpha", datetime_from=base),
+            _make_measurement(
+                value=50.0,
+                location_id=1,
+                location_name="Alpha",
+                datetime_from=base + timedelta(hours=1),
+            ),
+            _make_measurement(
+                value=5.0,
+                location_id=1,
+                location_name="Alpha",
+                datetime_from=base + timedelta(hours=2),
+            ),
+            # Station B: readings 30.0, 30.0, 30.0 -> mean 30.0 (highest mean)
+            _make_measurement(value=30.0, location_id=2, location_name="Beta", datetime_from=base),
+            _make_measurement(
+                value=30.0,
+                location_id=2,
+                location_name="Beta",
+                datetime_from=base + timedelta(hours=1),
+            ),
+            _make_measurement(
+                value=30.0,
+                location_id=2,
+                location_name="Beta",
+                datetime_from=base + timedelta(hours=2),
+            ),
+            # Station C: readings 10.0, 10.0 -> mean 10.0 (lowest mean, stops early)
+            _make_measurement(value=10.0, location_id=3, location_name="Gamma", datetime_from=base),
+            _make_measurement(
+                value=10.0,
+                location_id=3,
+                location_name="Gamma",
+                datetime_from=base + timedelta(hours=1),
+            ),
+        ]
+        result = _summarise_measurements(ms)
+        # Latest timestamp is 12:00 UTC with Alpha=5.0 and Beta=30.0 -> mean 17.5
+        assert "latest: 17.5 at 2024-06-01 12:00 UTC" in result
+        # Peak is Alpha=50.0 at 11:00 UTC
+        assert "peak: 50.0 at 2024-06-01 11:00 UTC (Alpha)" in result
+        # Station extremes by mean: Beta (30.0) highest, Gamma (10.0) lowest
+        assert "highest=Beta (30.0), lowest=Gamma (10.0)" in result
+
+    def test_mixed_units_kept_separate(self):
+        base = datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc)
+        ms = [
+            _make_measurement(
+                value=40.0,
+                parameter=Pollutant.NO2,
+                unit="µg/m³",
+                location_id=1,
+                location_name="Alpha",
+                datetime_from=base,
+            ),
+            _make_measurement(
+                value=60.0,
+                parameter=Pollutant.NO2,
+                unit="µg/m³",
+                location_id=2,
+                location_name="Beta",
+                datetime_from=base,
+            ),
+            _make_measurement(
+                value=0.02,
+                parameter=Pollutant.NO2,
+                unit="ppm",
+                location_id=3,
+                sensor_id=300,
+                location_name="Gamma",
+                datetime_from=base,
+            ),
+        ]
+        result = _summarise_measurements(ms)
+        assert "NO2 (µg/m³): 2 readings, min=40.0, max=60.0, avg=50.0" in result
+        assert "NO2 (ppm): 1 readings, min=0.0, max=0.0, avg=0.0" in result
+        # Confirm bucketed series did not mix units
+        assert "series (from 2024-06-01 10:00 UTC, step 1h): 50.0" in result
+        assert "series (from 2024-06-01 10:00 UTC, step 1h): 0.0" in result
+
+    def test_build_bucketed_series_normalises_non_utc_timestamps(self):
+        bst = timezone(timedelta(hours=1))
+        ms = [
+            _make_measurement(
+                value=10.0,
+                datetime_from=datetime(2024, 6, 1, 11, 0, tzinfo=bst),
+                datetime_to=datetime(2024, 6, 1, 12, 0, tzinfo=bst),
+            ),
+            _make_measurement(
+                value=20.0,
+                datetime_from=datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc),
+                datetime_to=datetime(2024, 6, 1, 11, 0, tzinfo=timezone.utc),
+            ),
+        ]
+        start_ts, series = _build_bucketed_series(ms, timedelta(hours=1))
+        assert start_ts == datetime(2024, 6, 1, 10, 0, tzinfo=timezone.utc)
+        assert series == [15.0]
 
 
 # ---------------------------------------------------------------------------
@@ -361,3 +576,74 @@ class TestGrounding:
         assert "London" in all_text
         assert "PM25" in all_text
         assert "Prior analysis text." in all_text
+        assert "latest:" in all_text
+        assert "peak:" in all_text
+        assert "series (" in all_text
+
+    async def test_analysis_prompt_uses_selected_range_label(self):
+        """Analysis system prompt reflects the selected range label, not hardcoded 48h."""
+        city_data = _make_city_data()
+        mock_llm = _fake_llm_response("Analysis.")
+
+        with (
+            patch(
+                "src.graph.nodes.fetch_city_data",
+                new_callable=AsyncMock,
+                return_value=city_data,
+            ),
+            patch("src.graph.nodes._get_llm", return_value=mock_llm),
+        ):
+            chain = build_analysis_chain()
+            await chain.ainvoke({
+                "city": "London",
+                "hours": 168,
+                "granularity": "days",
+                "range_label": "last 7 days",
+            })
+
+        call_args = mock_llm.ainvoke.call_args[0][0]
+        system_msg = call_args[0][1]
+        assert "last 7 days" in system_msg
+        assert "48 hours" not in system_msg
+        assert "time series" in system_msg
+        assert "fewer than 3" in system_msg
+
+    async def test_analysis_prompt_falls_back_to_hours_when_range_label_missing(self):
+        """When range_label is omitted, system prompt falls back to 'last {hours} hours'."""
+        city_data = _make_city_data()
+        mock_llm = _fake_llm_response("Analysis.")
+
+        with (
+            patch(
+                "src.graph.nodes.fetch_city_data",
+                new_callable=AsyncMock,
+                return_value=city_data,
+            ),
+            patch("src.graph.nodes._get_llm", return_value=mock_llm),
+        ):
+            chain = build_analysis_chain()
+            await chain.ainvoke({"city": "London", "hours": 24})
+
+        call_args = mock_llm.ainvoke.call_args[0][0]
+        system_msg = call_args[0][1]
+        assert "last 24 hours" in system_msg
+        assert "48 hours" not in system_msg
+
+    async def test_respond_prompt_mentions_time_series_and_timestamps(self):
+        """Respond system prompt guides the LLM to cite timestamps from the context."""
+        city_data = _make_city_data()
+        mock_llm = _fake_llm_response("Answer.")
+
+        with patch("src.graph.nodes._get_llm", return_value=mock_llm):
+            chain = build_chat_chain()
+            await chain.ainvoke({
+                "measurements": city_data,
+                "analysis": "Analysis.",
+                "user_question": "When was PM2.5 worst?",
+                "chat_history": [],
+            })
+
+        call_args = mock_llm.ainvoke.call_args[0][0]
+        system_msg = call_args[0][1]
+        assert "time series" in system_msg
+        assert "timestamp" in system_msg
