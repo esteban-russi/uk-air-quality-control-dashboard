@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta, timezone
 
+from src.data.who import WHO_GUIDELINES, Guideline, exceedance_summary, period_means
 from src.models.schemas import Measurement, Pollutant
 
 MAX_SERIES_POINTS: int = 48
@@ -163,6 +164,25 @@ def _format_series_line(
     )
 
 
+def _format_who_line(measurements: list[Measurement], pollutant: Pollutant, guideline: Guideline) -> str:
+    """Render the WHO guideline period-mean compliance line for one pollutant."""
+    exc = exceedance_summary(period_means(measurements, pollutant), guideline)
+    prefix = f"    WHO {guideline.averaging} guideline: {guideline.value:g} {guideline.unit}"
+    if exc.evaluated == 0 or exc.max_mean is None:
+        return f"{prefix}; no complete days"
+
+    suffix = ""
+    if exc.approximate:
+        suffix += " (approximate)"
+    if exc.rolling:
+        suffix += " (rolling 24-h)"
+    return (
+        f"{prefix}; station-days above: {exc.above}/{exc.evaluated}; "
+        f"highest {guideline.averaging} mean: {_fmt_num(exc.max_mean.value)} "
+        f"at {exc.max_mean.station} on {exc.max_mean.day.isoformat()}{suffix}"
+    )
+
+
 def summarise_measurements(measurements: list[Measurement]) -> str:
     """Build a compact text summary of measurements for the LLM context."""
     if not measurements:
@@ -208,5 +228,9 @@ def summarise_measurements(measurements: list[Measurement]) -> str:
         start_ts, raw_series = _build_bucketed_series(ms_sorted, native_step)
         series, effective_step = _downsample_series(raw_series, native_step)
         lines.append(_format_series_line(start_ts, effective_step, series))
+
+        guideline = WHO_GUIDELINES.get(pollutant)
+        if guideline is not None and unit == guideline.unit:
+            lines.append(_format_who_line(ms_sorted, pollutant, guideline))
 
     return "\n".join(lines)

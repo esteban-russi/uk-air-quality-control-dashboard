@@ -18,6 +18,7 @@ from src.config import (
     POLLUTANT_PARAMS,
 )
 from src.data.cities import CityCoordinates, get_city
+from src.data.units import normalise
 from src.models.schemas import (
     CityAirQuality,
     Measurement,
@@ -101,8 +102,9 @@ def _parse_measurement(
     sensor: dict,
     location_id: int,
     location_name: str,
+    warned_sensors: set[int] | None = None,
 ) -> Measurement | None:
-    """Parse a single hourly result into a Measurement model."""
+    """Parse a single measurement result into a normalised Measurement model."""
     param = sensor.get("parameter", {})
     param_name = param.get("name")
     if param_name not in Pollutant.__members__.values():
@@ -119,10 +121,30 @@ def _parse_measurement(
     if not dt_from or not dt_to:
         return None
 
+    raw_value = raw.get("value")
+    if raw_value is None or raw_value < 0:
+        return None
+
+    raw_unit = param.get("units", "")
+    normalised = normalise(raw_value, raw_unit, pollutant)
+    if normalised is None:
+        sensor_id = sensor.get("id")
+        if warned_sensors is None or sensor_id not in warned_sensors:
+            logger.warning(
+                "Dropping measurements for sensor %s (%s): unsupported unit %r",
+                sensor_id,
+                pollutant.value,
+                raw_unit,
+            )
+            if warned_sensors is not None and sensor_id is not None:
+                warned_sensors.add(sensor_id)
+        return None
+    norm_value, norm_unit = normalised
+
     return Measurement(
-        value=raw["value"],
+        value=norm_value,
         parameter=pollutant,
-        unit=param.get("units", ""),
+        unit=norm_unit,
         datetime_from=datetime.fromisoformat(dt_from.replace("Z", "+00:00")),
         datetime_to=datetime.fromisoformat(dt_to.replace("Z", "+00:00")),
         location_id=location_id,
@@ -182,6 +204,7 @@ async def fetch_city_data(
         # Group measurements by location
         by_loc: dict[int, list[Measurement]] = {}
         loc_meta: dict[int, dict] = {}
+        warned_sensors: set[int] = set()
         for (loc, sensor), raw_or_exc in zip(loc_sensor_pairs, results):
             loc_id: int = loc["id"]
             if isinstance(raw_or_exc, Exception):
@@ -189,7 +212,13 @@ async def fetch_city_data(
                 continue
             loc_meta.setdefault(loc_id, loc)
             for raw in raw_or_exc:
-                m = _parse_measurement(raw, sensor, loc_id, loc.get("name", ""))
+                m = _parse_measurement(
+                    raw,
+                    sensor,
+                    loc_id,
+                    loc.get("name", ""),
+                    warned_sensors=warned_sensors,
+                )
                 if m is not None:
                     by_loc.setdefault(loc_id, []).append(m)
 

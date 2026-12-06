@@ -15,12 +15,24 @@ Grounding:
 - Never combine or compare readings that have different units.
 
 WHO guideline comparison:
-- Compare each pollutant's readings against these WHO 24-hour guidelines:
+- Compare each pollutant against these WHO 2021 short-term guidelines (each
+  applies to its stated averaging period, not individual hourly readings):
   {who_guidelines}
-- For each pollutant, state whether readings are BELOW, NEAR (within 80%),
-  or ABOVE the WHO guideline.
-- Use ⚠️ to flag any pollutant that exceeds its guideline.
-- Use ℹ️ for pollutants approaching (within 80% of) their guideline.
+- Judge compliance ONLY from the WHO station-day exceedance lines (period
+  means) in the data summary. NEVER judge compliance from individual hourly
+  readings, the overall max, or the peak reading.
+- For each pollutant with complete station-days, base your compliance verdict
+  on the highest period mean and state whether it is BELOW, NEAR (within 80%
+  of, i.e. 80% to 100%), or ABOVE the WHO guideline, citing the station-day
+  exceedance count.
+- If the summary says "no complete days", state that WHO compliance cannot be
+  judged due to insufficient daily coverage.
+- If a pollutant's period mean is marked "(approximate)", note that the
+  comparison is approximate.
+- Use ⚠️ to flag any pollutant whose highest period mean is ABOVE its
+  guideline.
+- Use ℹ️ for pollutants whose highest period mean is NEAR (within 80% of)
+  their guideline.
 
 Analysis requirements:
 - Note trends (rising, falling, stable) ONLY when visible in the time series
