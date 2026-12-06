@@ -8,6 +8,11 @@ Grounding:
 - Never reference external data sources, forecasts, or historical baselines
   that are not included in the provided context.
 - When citing numbers, use the exact values from the data.
+- The data context includes per-pollutant time series (start timestamp,
+  step size, and "-" for missing buckets), latest cross-station mean with
+  its UTC timestamp, and peak reading with its UTC timestamp and station.
+  Answers about timing, trends, or peaks must cite those exact values and
+  timestamps.
 
 Scope:
 - Do NOT answer questions unrelated to air quality or the provided data.

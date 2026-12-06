@@ -10,7 +10,8 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from src.config import GEMINI_MODEL, GOOGLE_AI_STUDIO_API_KEY
 from src.data.openaq_client import fetch_city_data
 from src.graph.state import GraphState
-from src.models.schemas import ChatMessage, Measurement, Pollutant
+from src.graph.summary import summarise_measurements
+from src.models.schemas import ChatMessage, Measurement
 
 logger = logging.getLogger(__name__)
 
@@ -38,26 +39,7 @@ def _format_who_guidelines() -> str:
 
 def _summarise_measurements(measurements: list[Measurement]) -> str:
     """Build a compact text summary of measurements for the LLM context."""
-    if not measurements:
-        return "No measurements available."
-
-    by_pollutant: dict[Pollutant, list[Measurement]] = {}
-    for m in measurements:
-        by_pollutant.setdefault(m.parameter, []).append(m)
-
-    lines: list[str] = []
-    for pollutant, ms in sorted(by_pollutant.items(), key=lambda x: x[0].value):
-        ms.sort(key=lambda m: m.datetime_from)
-        values = [m.value for m in ms]
-        stations = sorted({m.location_name for m in ms})
-        avg = sum(values) / len(values)
-        lines.append(
-            f"  {pollutant.value.upper()} ({ms[0].unit}): "
-            f"{len(ms)} readings, "
-            f"min={min(values):.1f}, max={max(values):.1f}, avg={avg:.1f}, "
-            f"stations: {', '.join(stations)}"
-        )
-    return "\n".join(lines)
+    return summarise_measurements(measurements)
 
 
 def _get_llm() -> ChatGoogleGenerativeAI:
@@ -97,11 +79,12 @@ async def analyze(state: GraphState) -> GraphState:
     if data is None or state.get("error"):
         return {**state, "analysis": ""}
 
+    range_label = state.get("range_label") or f"last {state.get('hours', 48)} hours"
     summary = _summarise_measurements(data.all_measurements)
     system_prompt = _ANALYSIS_SYSTEM_PROMPT.format(
         who_guidelines=_format_who_guidelines(),
+        range_label=range_label,
     )
-    range_label = state.get("range_label") or f"last {state.get('hours', 48)} hours"
     user_content = (
         f"City: {data.city}\n"
         f"Stations reporting: {len(data.stations)}\n"
